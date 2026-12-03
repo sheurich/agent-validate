@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `--strict` flag (and `strict` action input) to treat SKILL.md quality
+  warnings (short description, missing trigger language, empty body,
+  body >500 lines) as errors
+- `--changed[=REF]` flag (and `changed` action input) to scope Tier 1
+  linters, `SKILL.md` validation, and Tier 2 Claude/Gemini manifest
+  checks to files changed against `REF` (default: `HEAD`) plus untracked
+  files (`crosscheck`, `pi`, and `validate-extra.sh` still run;
+  duplicate skill-name detection is skipped)
+- `--skip skill-links` option to opt out of `SKILL.md` broken local link
+  errors without skipping all `SKILL.md` validation
+- System-first `markdownlint` resolution: prefers native `markdownlint`
+  on `PATH` before falling back to `npx markdownlint-cli` (matching
+  `yamllint` and `ruff`)
+
+### Changed
+
+- **Breaking:** Broken relative links in `SKILL.md` bodies now emit
+  `Error` and fail validation by default (previously `Warning`, exit 0)
+- Tier 1 linters (`json`, `yaml`, `markdown`, `shell`, `python`) now run
+  in parallel with deterministic per-section output ordering
+- `SKILL.md` frontmatter parsing now parses all skills in a single
+  `node`/`js-yaml` invocation instead of spawning `npx js-yaml` once per
+  file; `jsonlint-mod` resolves once and runs in parallel via `xargs -P`;
+  `codex`/`opencode` skip redundant `AGENTS.md` re-linting when global
+  markdown already ran
+
+### Fixed
+
+- Trigger-language detection regex now recognizes `Triggers on:`,
+  `Triggers:`, `Trigger phrases:`, `Use whenever`, `Use to`,
+  `Use before/after`, and `When asked/working/...`
+- `SKILL.md` broken-link checker now strips fenced code blocks
+  (```` ``` ```` / `~~~`) and optional markdown link titles before
+  validating local paths, preventing false positives on code examples
+
 ## [1.6.1] - 2026-03-31
 
 ### Fixed

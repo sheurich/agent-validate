@@ -447,9 +447,280 @@ assert_pass_stderr "skill-body-too-long: warns about body >500 lines" \
     "body is.*lines.*recommended" \
     "$FIXTURES/skill-body-too-long" --skip "$SKIP_EXTERNAL,crosscheck"
 
-assert_pass_stderr "skill-broken-link: warns about broken local link" \
-    "Broken link target" \
+assert_fail_stderr "skill-broken-link: fails on broken local link by default" \
+    "Error: Broken link target" \
     "$FIXTURES/skill-broken-link" --skip "$SKIP_EXTERNAL,crosscheck"
+
+assert_pass "skill-broken-link: passes when skill-links is skipped" \
+    "$FIXTURES/skill-broken-link" --skip "$SKIP_EXTERNAL,crosscheck,skill-links"
+
+# Verify "Triggers on:" description phrasing does not false-negative
+test_description_triggers_on() {
+    local name="skill-description-triggers-on: accepts 'Triggers on:' without warning"
+    if [[ -n "$FILTER" ]] && [[ "$name" != *"$FILTER"* ]]; then
+        skipped=$((skipped + 1))
+        return
+    fi
+    local stderr_output exit_code=0
+    stderr_output=$("$VALIDATE" --skip "$SKIP_EXTERNAL,crosscheck" "$FIXTURES/skill-description-triggers-on" 2>&1 >/dev/null) || exit_code=$?
+    if [[ $exit_code -ne 0 ]]; then
+        echo "FAIL: $name (expected pass, got exit $exit_code)" >&2
+        failed=$((failed + 1))
+    elif echo "$stderr_output" | grep -q "Description lacks trigger language"; then
+        echo "FAIL: $name (false positive: 'Triggers on:' flagged as lacking trigger language)" >&2
+        echo "  Got: $stderr_output" >&2
+        failed=$((failed + 1))
+    else
+        echo "PASS: $name"
+        passed=$((passed + 1))
+    fi
+}
+test_description_triggers_on
+
+# Verify word boundaries and additional trigger phrasings
+test_trigger_language_variants() {
+    local name="skill-description-triggers: word boundaries and expanded phrasings"
+    if [[ -n "$FILTER" ]] && [[ "$name" != *"$FILTER"* ]]; then
+        skipped=$((skipped + 1))
+        return
+    fi
+    local tmpdir stderr_output
+    tmpdir=$(mktemp -d)
+    mkdir -p "$tmpdir/skills/use-after" "$tmpdir/skills/when-asked" "$tmpdir/skills/substring-trap"
+    cat > "$tmpdir/skills/use-after/SKILL.md" <<'EOF'
+---
+name: use-after
+description: Reviews sessions. Use after completing operational work to find gaps.
+---
+
+# Use After
+EOF
+    cat > "$tmpdir/skills/when-asked/SKILL.md" <<'EOF'
+---
+name: when-asked
+description: Audits clusters when asked to investigate pod restarts or crashloops.
+---
+
+# When Asked
+EOF
+    cat > "$tmpdir/skills/substring-trap/SKILL.md" <<'EOF'
+---
+name: substring-trap
+description: Handles repository hygiene because this improves maintainability over time.
+---
+
+# Substring Trap
+EOF
+    stderr_output=$("$VALIDATE" --skip "$SKIP_EXTERNAL,crosscheck" "$tmpdir" 2>&1 >/dev/null) || {
+        echo "FAIL: $name (unexpected non-zero exit)" >&2
+        rm -rf "$tmpdir"
+        failed=$((failed + 1))
+        return
+    }
+    rm -rf "$tmpdir"
+    if echo "$stderr_output" | grep -qE "use-after/SKILL.md|when-asked/SKILL.md"; then
+        echo "FAIL: $name (false positive on valid expanded trigger phrasing)" >&2
+        echo "  Got: $stderr_output" >&2
+        failed=$((failed + 1))
+    elif ! echo "$stderr_output" | grep -q "substring-trap/SKILL.md"; then
+        echo "FAIL: $name ('because this' should not count as trigger language)" >&2
+        echo "  Got: $stderr_output" >&2
+        failed=$((failed + 1))
+    else
+        echo "PASS: $name"
+        passed=$((passed + 1))
+    fi
+}
+test_trigger_language_variants
+
+# Verify fenced code blocks and link titles do not trigger broken link errors
+test_link_in_fenced_code() {
+    local name="skill-link-in-fenced-code: fenced code links and titled links pass"
+    if [[ -n "$FILTER" ]] && [[ "$name" != *"$FILTER"* ]]; then
+        skipped=$((skipped + 1))
+        return
+    fi
+    local stderr_output exit_code=0
+    stderr_output=$("$VALIDATE" --skip "$SKIP_EXTERNAL,crosscheck" "$FIXTURES/skill-link-in-fenced-code" 2>&1 >/dev/null) || exit_code=$?
+    if [[ $exit_code -ne 0 ]]; then
+        echo "FAIL: $name (expected pass, got exit $exit_code)" >&2
+        echo "  Got: $stderr_output" >&2
+        failed=$((failed + 1))
+    elif echo "$stderr_output" | grep -q "Broken link target"; then
+        echo "FAIL: $name (false positive: fenced code link flagged as broken)" >&2
+        echo "  Got: $stderr_output" >&2
+        failed=$((failed + 1))
+    else
+        echo "PASS: $name"
+        passed=$((passed + 1))
+    fi
+}
+test_link_in_fenced_code
+
+# --- --strict mode: SKILL.md quality warnings promoted to errors ---
+
+assert_fail_stderr "strict: skill-description-short fails under --strict" \
+    "Error: Description is only" \
+    "$FIXTURES/skill-description-short" --strict --skip "$SKIP_EXTERNAL,crosscheck"
+
+assert_fail_stderr "strict: skill-description-no-when fails under --strict" \
+    "Error: Description lacks trigger language" \
+    "$FIXTURES/skill-description-no-when" --strict --skip "$SKIP_EXTERNAL,crosscheck"
+
+assert_fail_stderr "strict: skill-body-empty fails under --strict" \
+    "Error: SKILL.md body is empty" \
+    "$FIXTURES/skill-body-empty" --strict --skip "$SKIP_EXTERNAL,crosscheck"
+
+assert_fail_stderr "strict: skill-body-too-long fails under --strict" \
+    "Error: SKILL.md body is.*lines" \
+    "$FIXTURES/skill-body-too-long" --strict --skip "$SKIP_EXTERNAL,crosscheck"
+
+assert_pass "strict: skill-description-triggers-on passes under --strict" \
+    "$FIXTURES/skill-description-triggers-on" --strict --skip "$SKIP_EXTERNAL,crosscheck"
+
+# --- --changed mode: git-diff scoping ---
+
+test_changed_non_git() {
+    local name="changed: non-git directory fails cleanly"
+    if [[ -n "$FILTER" ]] && [[ "$name" != *"$FILTER"* ]]; then
+        skipped=$((skipped + 1))
+        return
+    fi
+    local tmpdir stderr_output exit_code=0
+    tmpdir=$(mktemp -d)
+    stderr_output=$("$VALIDATE" --changed --skip "$SKIP_EXTERNAL,crosscheck" "$tmpdir" 2>&1 >/dev/null) || exit_code=$?
+    rm -rf "$tmpdir"
+    if [[ $exit_code -ne 0 ]] && echo "$stderr_output" | grep -q "requires a Git repository"; then
+        echo "PASS: $name"
+        passed=$((passed + 1))
+    else
+        echo "FAIL: $name (exit=$exit_code, stderr=$stderr_output)" >&2
+        failed=$((failed + 1))
+    fi
+}
+test_changed_non_git
+
+test_changed_scoping() {
+    local name="changed: skips unchanged broken files and catches changed broken files"
+    if [[ -n "$FILTER" ]] && [[ "$name" != *"$FILTER"* ]]; then
+        skipped=$((skipped + 1))
+        return
+    fi
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    git -C "$tmpdir" init -q
+    git -C "$tmpdir" config user.name "Test"
+    git -C "$tmpdir" config user.email "test@example.com"
+    git -C "$tmpdir" config commit.gpgsign false
+
+    # Commit a broken JSON and a broken-link SKILL.md in initial commit
+    mkdir -p "$tmpdir/skills/existing-bad"
+    echo '{"bad": true,}' > "$tmpdir/existing.json"
+    cat > "$tmpdir/skills/existing-bad/SKILL.md" <<'EOF'
+---
+name: existing-bad
+description: Use when testing changed-file scoping.
+---
+
+# Existing Bad
+
+See [missing](./does-not-exist.md).
+EOF
+    git -C "$tmpdir" add -A
+    git -C "$tmpdir" commit -q -m "initial"
+
+    # 1. Clean working tree with --changed should pass (unchanged broken files skipped)
+    if ! "$VALIDATE" --changed --skip "yaml,markdown,shell,python,claude,gemini,pi,codex,opencode,crosscheck" "$tmpdir" >/dev/null 2>&1; then
+        echo "FAIL: $name (clean --changed should have skipped unchanged broken files)" >&2
+        rm -rf "$tmpdir"
+        failed=$((failed + 1))
+        return
+    fi
+
+    # 2. Add an untracked broken JSON (with spaces in filename) -> --changed must fail with json error
+    echo '{"also_bad": 1,}' > "$tmpdir/new bad.json"
+    local step2_err="" step2_rc=0
+    step2_err=$("$VALIDATE" --changed --skip "yaml,markdown,shell,python,claude,gemini,pi,codex,opencode,crosscheck,skills" "$tmpdir" 2>&1 >/dev/null) || step2_rc=$?
+    if [[ $step2_rc -eq 0 ]] || ! echo "$step2_err" | grep -qiE "parse error|Validation failed"; then
+        echo "FAIL: $name (untracked broken JSON should have failed --changed; rc=$step2_rc, err=$step2_err)" >&2
+        rm -rf "$tmpdir"
+        failed=$((failed + 1))
+        return
+    fi
+
+    # 3. Fix new bad.json, commit a broken SKILL.md in HEAD, verify --changed=HEAD~1 catches ONLY new-bad-skill
+    rm -f "$tmpdir/new bad.json"
+    mkdir -p "$tmpdir/skills/new-bad-skill"
+    cat > "$tmpdir/skills/new-bad-skill/SKILL.md" <<'EOF'
+---
+name: new-bad-skill
+description: Use when testing changed-ref scoping.
+---
+
+# New Bad Skill
+
+See [missing](./nope.md).
+EOF
+    git -C "$tmpdir" add -A
+    git -C "$tmpdir" commit -q -m "add broken skill"
+    local step3_err="" step3_rc=0
+    step3_err=$("$VALIDATE" --changed=HEAD~1 --skip "$SKIP_EXTERNAL,crosscheck,json,yaml,markdown,shell,python" "$tmpdir" 2>&1 >/dev/null) || step3_rc=$?
+    if [[ $step3_rc -eq 0 ]] || ! echo "$step3_err" | grep -q "new-bad-skill/SKILL.md"; then
+        echo "FAIL: $name (--changed=HEAD~1 should have reported new-bad-skill; rc=$step3_rc, err=$step3_err)" >&2
+        rm -rf "$tmpdir"
+        failed=$((failed + 1))
+        return
+    fi
+    if echo "$step3_err" | grep -q "existing-bad/SKILL.md"; then
+        echo "FAIL: $name (--changed=HEAD~1 should not have checked unchanged existing-bad)" >&2
+        rm -rf "$tmpdir"
+        failed=$((failed + 1))
+        return
+    fi
+
+    # 4. Invalid ref and empty --changed= fail cleanly
+    if "$VALIDATE" --changed=nonexistent-ref-xyz --skip "$SKIP_EXTERNAL,crosscheck" "$tmpdir" >/dev/null 2>&1; then
+        echo "FAIL: $name (--changed=nonexistent-ref should fail)" >&2
+        rm -rf "$tmpdir"
+        failed=$((failed + 1))
+        return
+    fi
+    if "$VALIDATE" --changed= --skip "$SKIP_EXTERNAL,crosscheck" "$tmpdir" >/dev/null 2>&1; then
+        echo "FAIL: $name (empty --changed= should fail)" >&2
+        rm -rf "$tmpdir"
+        failed=$((failed + 1))
+        return
+    fi
+
+    rm -rf "$tmpdir"
+    echo "PASS: $name"
+    passed=$((passed + 1))
+}
+test_changed_scoping
+
+# --- System-first markdownlint check ---
+test_system_markdownlint() {
+    local name="markdownlint: prefers system markdownlint on PATH when available"
+    if [[ -n "$FILTER" ]] && [[ "$name" != *"$FILTER"* ]]; then
+        skipped=$((skipped + 1))
+        return
+    fi
+    if ! command -v markdownlint >/dev/null 2>&1; then
+        echo "SKIP: $name (system markdownlint not installed)"
+        skipped=$((skipped + 1))
+        return
+    fi
+    local stdout_output exit_code=0
+    stdout_output=$("$VALIDATE" --verbose --skip "json,yaml,shell,python,claude,gemini,pi,codex,opencode,crosscheck,skills" "$FIXTURES/empty-dir" 2>/dev/null) || exit_code=$?
+    if [[ $exit_code -eq 0 ]] && echo "$stdout_output" | grep -q "Using system markdownlint"; then
+        echo "PASS: $name"
+        passed=$((passed + 1))
+    else
+        echo "FAIL: $name (exit=$exit_code, stdout=$stdout_output)" >&2
+        failed=$((failed + 1))
+    fi
+}
+test_system_markdownlint
 
 # Verify inline-code link syntax is not mistaken for a real broken link
 test_link_in_code() {

@@ -4,12 +4,12 @@ When reviewing changes to `validate.sh`, `action.yml`, or test fixtures in this 
 
 ## Architecture
 
-- **Zero-config**: consumers run `./validate.sh [--skip CHECKS] [--verbose] [--quiet] [--version] [-h|--help] [dir]` or use the GitHub Action with no setup
+- **Zero-config**: consumers run `./validate.sh [--skip CHECKS] [--strict] [--changed[=REF]] [--verbose] [--quiet] [--version] [-h|--help] [dir]` or use the GitHub Action with no setup
 - **Auto-detect**: platforms are detected by file presence (`.claude-plugin/`, `gemini-extension.json`, `package.json` with `.pi`, `AGENTS.md`)
 - **Tiered**: tier 1 (generic linting) runs unconditionally; tier 2 (platform CLI tools) runs only when platform files exist
 - **SHA-pinned**: all GitHub Actions in CI use full commit SHAs, not tags
 - **Bundled defaults**: `defaults/.yamllint.yml` and `defaults/.markdownlint.json` are used unless the target repo provides its own config
-- **System-first tool detection**: yamllint and ruff prefer system-installed versions before falling back to `uvx`
+- **System-first tool detection**: markdownlint, yamllint, and ruff prefer system-installed versions before falling back to `npx`/`uvx`
 - **Action tool install**: ruff is pip-installed in the action (no uvx dependency in CI)
 - **Spec traceability**: validation checks in validate.sh cite `# Ref:` comments pointing to vendored reference file and line ranges
 

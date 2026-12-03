@@ -2,7 +2,7 @@
 # validate.sh — Cross-agent plugin/extension/skill validation
 #
 # Usage:
-#   ./validate.sh [--skip CHECKS] [--verbose] [--quiet] [--version] [-h|--help] [TARGET_DIR]
+#   ./validate.sh [--skip CHECKS] [--strict] [--changed[=REF]] [--check-deploy] [--verbose] [--quiet] [--version] [-h|--help] [TARGET_DIR]
 #
 # Environment variables:
 #   VALIDATE_SKIP          Comma-separated checks to skip
@@ -28,6 +28,8 @@ Cross-agent plugin/extension/skill validation.
 
 Options:
   --skip CHECKS   Comma-separated checks to skip (repeatable)
+  --strict        Treat SKILL.md quality warnings as errors
+  --changed[=REF] Only validate files changed vs REF (default: HEAD) plus untracked files
   --verbose       Show detailed output
   --quiet         Show only errors and summary
   --check-deploy  Verify installed state matches repo manifests (Tier 3)
@@ -48,6 +50,7 @@ Skip values:
   crosscheck  Cross-platform metadata consistency
   skills      SKILL.md frontmatter validation
   skill-name-match  Allow SKILL.md name ≠ folder name
+  skill-links       Skip broken local link check in SKILL.md body
 
 Environment variables:
   VALIDATE_SKIP   Comma-separated checks to skip (merged with --skip)
@@ -73,6 +76,9 @@ TARGET_DIR=""
 VERBOSE=false
 QUIET=false
 CHECK_DEPLOY=false
+STRICT=false
+CHANGED_ONLY=false
+CHANGED_REF="HEAD"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -94,6 +100,23 @@ while [[ $# -gt 0 ]]; do
             ;;
         --check-deploy)
             CHECK_DEPLOY=true
+            shift
+            ;;
+        --strict)
+            STRICT=true
+            shift
+            ;;
+        --changed)
+            CHANGED_ONLY=true
+            shift
+            ;;
+        --changed=*)
+            CHANGED_ONLY=true
+            CHANGED_REF="${1#--changed=}"
+            if [[ -z "$CHANGED_REF" ]]; then
+                echo "Error: --changed= requires a Git ref (e.g., --changed=origin/main)" >&2
+                exit 1
+            fi
             shift
             ;;
         --skip)
@@ -162,15 +185,71 @@ if [[ -n "$TARGET_DIR" ]]; then
     cd "$TARGET_DIR"
 fi
 
+# --- Temp workspace & signal cleanup ---
+VALIDATE_TMPDIR=$(mktemp -d)
+tier1_pids=()
+cleanup() {
+    local pid
+    for pid in ${tier1_pids[@]+"${tier1_pids[@]}"}; do
+        kill "$pid" 2>/dev/null || true
+    done
+    rm -rf "$VALIDATE_TMPDIR"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
 # --- Output helpers ---
 # info: section headers and progress (suppressed by --quiet)
 # detail: verbose-only output
+# quality_warn: warning by default, error under --strict
 info() {
     $QUIET || echo "$@"
 }
 
 detail() {
     $VERBOSE && echo "$@" || true
+}
+
+quality_warn() {
+    if $STRICT; then
+        echo "Error: $*" >&2
+        errors=$((errors + 1))
+    else
+        echo "Warning: $*" >&2
+    fi
+}
+
+# --- Changed-file scoping (--changed) ---
+CHANGED_FILES_LIST="$VALIDATE_TMPDIR/changed_files.txt"
+if $CHANGED_ONLY; then
+    if [[ "$(git rev-parse --is-inside-work-tree 2>/dev/null || true)" != "true" ]]; then
+        echo "Error: --changed requires a Git repository" >&2
+        exit 1
+    fi
+    if ! git rev-parse --verify "${CHANGED_REF}^{commit}" >/dev/null 2>&1; then
+        echo "Error: --changed ref '$CHANGED_REF' is not a valid commit" >&2
+        exit 1
+    fi
+    {
+        git -c core.quotepath=false diff --name-only --diff-filter=ACMR --relative "$CHANGED_REF"
+        git -c core.quotepath=false ls-files --others --exclude-standard
+    } | sed '/^$/d; s|^|./|' | sort -u > "$CHANGED_FILES_LIST"
+    changed_count=$(wc -l < "$CHANGED_FILES_LIST" | tr -d ' ')
+    detail "Changed-file mode (ref=$CHANGED_REF): $changed_count file(s)"
+    if [[ "$changed_count" -eq 0 ]]; then
+        info "Note: --changed found 0 changed files against '$CHANGED_REF'"
+    fi
+fi
+
+is_changed_file() {
+    local p="./${1#./}"
+    grep -qxF "$p" "$CHANGED_FILES_LIST"
+}
+
+any_changed_prefix() {
+    local prefix="./${1#./}"
+    awk -v p="$prefix" 'index($0, p) == 1 { found = 1; exit } END { exit !found }' "$CHANGED_FILES_LIST"
 }
 
 # --- Skip check helper ---
@@ -194,6 +273,90 @@ run_npx() {
     return 0
 }
 
+# --- Native / cached tool resolvers ---
+markdownlint_cmd=()
+resolve_markdownlint() {
+    if [[ ${#markdownlint_cmd[@]} -gt 0 ]]; then
+        return 0
+    fi
+    if command -v markdownlint >/dev/null 2>&1; then
+        markdownlint_cmd=(markdownlint)
+        if $VERBOSE; then
+            detail "Using system markdownlint ($(markdownlint --version 2>&1 | head -1))"
+        fi
+    else
+        local bin=""
+        bin=$(npx --yes -p "markdownlint-cli@${MARKDOWNLINT_VERSION}" sh -c 'command -v markdownlint' 2>/dev/null) || true
+        if [[ -n "$bin" && -x "$bin" ]]; then
+            markdownlint_cmd=("$bin")
+        else
+            markdownlint_cmd=(npx --yes "markdownlint-cli@${MARKDOWNLINT_VERSION}")
+        fi
+    fi
+}
+
+# Single-pass SKILL.md frontmatter parser using cached js-yaml in one node process.
+# Writes a JSON array of {ok, empty, data, error} entries matching input order to $1.
+JS_YAML_NODE_PATH=""
+resolve_js_yaml() {
+    if [[ -n "$JS_YAML_NODE_PATH" ]]; then
+        return 0
+    fi
+    local bin=""
+    bin=$(npx --yes -p "js-yaml@${JS_YAML_VERSION}" sh -c 'command -v js-yaml' 2>/dev/null) || true
+    if [[ -n "$bin" && -x "$bin" ]]; then
+        JS_YAML_NODE_PATH="$(dirname "$(dirname "$bin")")"
+        return 0
+    fi
+    return 1
+}
+
+parse_skill_frontmatters() {
+    local out_file="$1"
+    shift
+    if [[ $# -eq 0 ]]; then
+        echo '[]' > "$out_file"
+        return 0
+    fi
+    if ! resolve_js_yaml; then
+        return 1
+    fi
+    printf '%s\0' "$@" | JS_YAML_NODE_PATH="$JS_YAML_NODE_PATH" node -e '
+        const fs = require("fs");
+        const path = require("path");
+        const yaml = require(path.join(process.env.JS_YAML_NODE_PATH, "js-yaml"));
+        const files = fs.readFileSync(0, "utf8").split("\0").filter(Boolean);
+        const results = files.map((file) => {
+            try {
+                const content = fs.readFileSync(file, "utf8");
+                const lines = content.split(/\r?\n/);
+                let count = 0;
+                const fmLines = [];
+                for (const line of lines) {
+                    if (line === "---") {
+                        count++;
+                        if (count === 2) break;
+                        continue;
+                    }
+                    if (count === 1) fmLines.push(line);
+                }
+                const raw = fmLines.join("\n").trim();
+                if (!raw) {
+                    return { ok: false, empty: true, data: null, error: "" };
+                }
+                const data = yaml.load(fmLines.join("\n"));
+                if (data === undefined || data === null) {
+                    return { ok: false, empty: true, data: null, error: "" };
+                }
+                return { ok: true, empty: false, data, error: "" };
+            } catch (err) {
+                return { ok: false, empty: false, data: null, error: err.message || String(err) };
+            }
+        });
+        process.stdout.write(JSON.stringify(results));
+    ' > "$out_file"
+}
+
 # --- Linter config resolution ---
 # Resolve after cd so repo-local configs are detected in TARGET_DIR.
 # Use repo-local config if present, otherwise fall back to bundled defaults.
@@ -210,82 +373,161 @@ fi
 # --- State ---
 errors=0
 
-# --- Tier 1: Generic linting ---
+# --- Tier 1: Generic linting (parallelized, deterministic output order) ---
+
+tier1_pids=()
+tier1_names=()
+markdown_ran=false
+
+# Resolve markdownlint once in the parent if any markdown check will run
+if ! should_skip "markdown" || { ! should_skip "codex" && [[ -f "AGENTS.md" || -f "codex.md" ]]; } || { ! should_skip "opencode" && [[ -f "AGENTS.md" ]]; }; then
+    resolve_markdownlint
+fi
 
 if ! should_skip "json"; then
-    info "=== Validating JSON ==="
-    json_files=()
-    while IFS= read -r -d '' f; do
-        json_files+=("$f")
-    done < <(find -P . -name "*.json" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./.venv/*" -not -path "*/site-packages/*" -not -path "*/vendor/*" -print0)
-    if [[ ${#json_files[@]} -gt 0 ]]; then
-        printf '%s\0' "${json_files[@]}" | xargs -0 -n1 npx --yes "jsonlint-mod@${JSONLINT_VERSION}" -q || errors=$((errors + 1))
-    else
-        info "No JSON files found, skipping"
-    fi
+    (
+        info "=== Validating JSON ==="
+        json_files=()
+        while IFS= read -r -d '' f; do
+            if $CHANGED_ONLY && ! is_changed_file "$f"; then
+                continue
+            fi
+            json_files+=("$f")
+        done < <(find -P . -name "*.json" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./.venv/*" -not -path "*/site-packages/*" -not -path "*/vendor/*" -print0)
+        if [[ ${#json_files[@]} -gt 0 ]]; then
+            jsonlint_bin=$(npx --yes -p "jsonlint-mod@${JSONLINT_VERSION}" sh -c 'command -v jsonlint' 2>/dev/null) || true
+            if [[ -n "$jsonlint_bin" && -x "$jsonlint_bin" ]]; then
+                printf '%s\0' "${json_files[@]}" | xargs -0 -n1 -P 4 "$jsonlint_bin" -q
+            else
+                printf '%s\0' "${json_files[@]}" | xargs -0 -n1 npx --yes "jsonlint-mod@${JSONLINT_VERSION}" -q
+            fi
+        else
+            info "No JSON files found, skipping"
+        fi
+    ) >"$VALIDATE_TMPDIR/tier1_json.out" 2>"$VALIDATE_TMPDIR/tier1_json.err" &
+    tier1_pids+=("$!")
+    tier1_names+=("json")
 fi
 
 if ! should_skip "yaml"; then
-    info "=== Validating YAML ==="
-    yaml_files=()
-    while IFS= read -r -d '' f; do
-        yaml_files+=("$f")
-    done < <(find -P . \( -name "*.yml" -o -name "*.yaml" \) -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./.venv/*" -not -path "*/site-packages/*" -not -path "*/vendor/*" -print0)
-    if [[ ${#yaml_files[@]} -gt 0 ]]; then
-        # Use system yamllint if available (e.g. pip install in CI), otherwise uvx
-        yamllint_cmd=(uvx "yamllint@${YAMLLINT_VERSION}")
-        if command -v yamllint >/dev/null 2>&1; then
-            yamllint_cmd=(yamllint)
-            detail "Using system yamllint ($(yamllint --version 2>&1 | head -1))"
+    (
+        info "=== Validating YAML ==="
+        yaml_files=()
+        while IFS= read -r -d '' f; do
+            if $CHANGED_ONLY && ! is_changed_file "$f"; then
+                continue
+            fi
+            yaml_files+=("$f")
+        done < <(find -P . \( -name "*.yml" -o -name "*.yaml" \) -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./.venv/*" -not -path "*/site-packages/*" -not -path "*/vendor/*" -print0)
+        if [[ ${#yaml_files[@]} -gt 0 ]]; then
+            # Use system yamllint if available (e.g. pip install in CI), otherwise uvx
+            yamllint_cmd=(uvx "yamllint@${YAMLLINT_VERSION}")
+            if command -v yamllint >/dev/null 2>&1; then
+                yamllint_cmd=(yamllint)
+                if $VERBOSE; then
+                    detail "Using system yamllint ($(yamllint --version 2>&1 | head -1))"
+                fi
+            fi
+            printf '%s\0' "${yaml_files[@]}" | xargs -0 "${yamllint_cmd[@]}" ${yamllint_config_args[@]+"${yamllint_config_args[@]}"}
+        else
+            info "No YAML files found, skipping"
         fi
-        printf '%s\0' "${yaml_files[@]}" | xargs -0 "${yamllint_cmd[@]}" ${yamllint_config_args[@]+"${yamllint_config_args[@]}"} || errors=$((errors + 1))
-    else
-        info "No YAML files found, skipping"
-    fi
+    ) >"$VALIDATE_TMPDIR/tier1_yaml.out" 2>"$VALIDATE_TMPDIR/tier1_yaml.err" &
+    tier1_pids+=("$!")
+    tier1_names+=("yaml")
 fi
 
 if ! should_skip "markdown"; then
-    info "=== Validating Markdown ==="
-    npx --yes "markdownlint-cli@${MARKDOWNLINT_VERSION}" '**/*.md' \
-        --ignore node_modules --ignore '**/vendor/**' \
-        ${markdownlint_config_args[@]+"${markdownlint_config_args[@]}"} || errors=$((errors + 1))
+    markdown_ran=true
+    (
+        info "=== Validating Markdown ==="
+        if $CHANGED_ONLY; then
+            md_files=()
+            while IFS= read -r -d '' f; do
+                if is_changed_file "$f"; then
+                    md_files+=("$f")
+                fi
+            done < <(find -P . -name "*.md" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./.venv/*" -not -path "*/vendor/*" -print0)
+            if [[ ${#md_files[@]} -gt 0 ]]; then
+                "${markdownlint_cmd[@]}" "${md_files[@]}" \
+                    ${markdownlint_config_args[@]+"${markdownlint_config_args[@]}"}
+            else
+                info "No changed Markdown files found, skipping"
+            fi
+        else
+            "${markdownlint_cmd[@]}" '**/*.md' \
+                --ignore node_modules --ignore '**/vendor/**' \
+                ${markdownlint_config_args[@]+"${markdownlint_config_args[@]}"}
+        fi
+    ) >"$VALIDATE_TMPDIR/tier1_markdown.out" 2>"$VALIDATE_TMPDIR/tier1_markdown.err" &
+    tier1_pids+=("$!")
+    tier1_names+=("markdown")
 fi
 
 if ! should_skip "shell"; then
-    if ! command -v shellcheck >/dev/null 2>&1; then
-        echo "Warning: shellcheck not found, skipping shell linting" >&2
-    else
-        info "=== Validating Shell ==="
-        shell_files=()
-        while IFS= read -r -d '' f; do
-            shell_files+=("$f")
-        done < <(find -P . -name "*.sh" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./.venv/*" -not -path "*/vendor/*" -print0)
-        if [[ ${#shell_files[@]} -gt 0 ]]; then
-            printf '%s\0' "${shell_files[@]}" | xargs -0 shellcheck || errors=$((errors + 1))
+    (
+        if ! command -v shellcheck >/dev/null 2>&1; then
+            echo "Warning: shellcheck not found, skipping shell linting" >&2
         else
-            info "No shell files found, skipping"
+            info "=== Validating Shell ==="
+            shell_files=()
+            while IFS= read -r -d '' f; do
+                if $CHANGED_ONLY && ! is_changed_file "$f"; then
+                    continue
+                fi
+                shell_files+=("$f")
+            done < <(find -P . -name "*.sh" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./.venv/*" -not -path "*/vendor/*" -print0)
+            if [[ ${#shell_files[@]} -gt 0 ]]; then
+                printf '%s\0' "${shell_files[@]}" | xargs -0 shellcheck
+            else
+                info "No shell files found, skipping"
+            fi
         fi
-    fi
+    ) >"$VALIDATE_TMPDIR/tier1_shell.out" 2>"$VALIDATE_TMPDIR/tier1_shell.err" &
+    tier1_pids+=("$!")
+    tier1_names+=("shell")
 fi
 
 if ! should_skip "python"; then
-    info "=== Validating Python ==="
-    py_files=()
-    while IFS= read -r -d '' f; do
-        py_files+=("$f")
-    done < <(find -P . -name "*.py" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./.venv/*" -not -path "*/site-packages/*" -not -path "*/vendor/*" -print0)
-    if [[ ${#py_files[@]} -gt 0 ]]; then
-        # Use system ruff if available, otherwise uvx
-        ruff_cmd=(uvx "ruff@${RUFF_VERSION}")
-        if command -v ruff >/dev/null 2>&1; then
-            ruff_cmd=(ruff)
-            detail "Using system ruff ($(ruff --version 2>&1 | head -1))"
+    (
+        info "=== Validating Python ==="
+        py_files=()
+        while IFS= read -r -d '' f; do
+            if $CHANGED_ONLY && ! is_changed_file "$f"; then
+                continue
+            fi
+            py_files+=("$f")
+        done < <(find -P . -name "*.py" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./.venv/*" -not -path "*/site-packages/*" -not -path "*/vendor/*" -print0)
+        if [[ ${#py_files[@]} -gt 0 ]]; then
+            # Use system ruff if available, otherwise uvx
+            ruff_cmd=(uvx "ruff@${RUFF_VERSION}")
+            if command -v ruff >/dev/null 2>&1; then
+                ruff_cmd=(ruff)
+                if $VERBOSE; then
+                    detail "Using system ruff ($(ruff --version 2>&1 | head -1))"
+                fi
+            fi
+            printf '%s\0' "${py_files[@]}" | xargs -0 "${ruff_cmd[@]}" check
+        else
+            info "No Python files found, skipping"
         fi
-        printf '%s\0' "${py_files[@]}" | xargs -0 "${ruff_cmd[@]}" check || errors=$((errors + 1))
-    else
-        info "No Python files found, skipping"
-    fi
+    ) >"$VALIDATE_TMPDIR/tier1_python.out" 2>"$VALIDATE_TMPDIR/tier1_python.err" &
+    tier1_pids+=("$!")
+    tier1_names+=("python")
 fi
+
+# Collect Tier 1 results in deterministic order
+for ((i = 0; i < ${#tier1_pids[@]}; i++)); do
+    t1_rc=0
+    wait "${tier1_pids[$i]}" || t1_rc=$?
+    t1_name="${tier1_names[$i]}"
+    [[ -s "$VALIDATE_TMPDIR/tier1_${t1_name}.out" ]] && cat "$VALIDATE_TMPDIR/tier1_${t1_name}.out"
+    [[ -s "$VALIDATE_TMPDIR/tier1_${t1_name}.err" ]] && cat "$VALIDATE_TMPDIR/tier1_${t1_name}.err" >&2
+    if [[ $t1_rc -ne 0 ]]; then
+        errors=$((errors + 1))
+    fi
+done
+tier1_pids=()
 
 # --- Tier 2: Platform-specific ---
 
@@ -297,7 +539,15 @@ export GEMINI_API_KEY
 
 # Claude Code
 if ! should_skip "claude"; then
+    claude_should_run=false
     if [[ -d ".claude-plugin" ]]; then
+        if ! $CHANGED_ONLY; then
+            claude_should_run=true
+        elif any_changed_prefix ".claude-plugin/" || any_changed_prefix "plugins/" || any_changed_prefix "commands/" || any_changed_prefix "agents/" || any_changed_prefix "hooks/" || any_changed_prefix "skills/"; then
+            claude_should_run=true
+        fi
+    fi
+    if $claude_should_run; then
         info "=== Validating Claude Code plugin ==="
         run_npx --yes "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" plugin validate . || errors=$((errors + 1))
 
@@ -338,7 +588,7 @@ fi
 
 # Gemini CLI
 if ! should_skip "gemini"; then
-    if [[ -f "gemini-extension.json" ]]; then
+    if [[ -f "gemini-extension.json" ]] && { ! $CHANGED_ONLY || is_changed_file "gemini-extension.json"; }; then
         info "=== Validating Gemini extension ==="
         run_npx --yes "@google/gemini-cli@${GEMINI_CLI_VERSION}" extensions validate . || errors=$((errors + 1))
     fi
@@ -415,10 +665,14 @@ if ! should_skip "codex"; then
         for f in AGENTS.md codex.md; do
             if [[ -f "$f" ]]; then
                 info "Found: $f"
-                # Lint agent instruction files (runs even when global markdown
-                # is skipped — this is a platform-specific check).
-                npx --yes "markdownlint-cli@${MARKDOWNLINT_VERSION}" "$f" \
-                    ${markdownlint_config_args[@]+"${markdownlint_config_args[@]}"} || errors=$((errors + 1))
+                # Lint agent instruction files when global markdown was skipped
+                # (avoid redundant re-lint when global markdown already ran).
+                if ! $markdown_ran; then
+                    if ! $CHANGED_ONLY || is_changed_file "$f"; then
+                        "${markdownlint_cmd[@]}" "$f" \
+                            ${markdownlint_config_args[@]+"${markdownlint_config_args[@]}"} || errors=$((errors + 1))
+                    fi
+                fi
             fi
         done
     fi
@@ -429,10 +683,14 @@ if ! should_skip "opencode"; then
     if [[ -f "AGENTS.md" ]]; then
         info "=== Detecting OpenCode agent files ==="
         info "Found: AGENTS.md"
-        # Lint agent instruction files (runs even when global markdown
-        # is skipped — this is a platform-specific check).
-        npx --yes "markdownlint-cli@${MARKDOWNLINT_VERSION}" "AGENTS.md" \
-            ${markdownlint_config_args[@]+"${markdownlint_config_args[@]}"} || errors=$((errors + 1))
+        # Lint agent instruction files when global markdown was skipped
+        # (and not already linted by codex above).
+        if ! $markdown_ran && should_skip "codex"; then
+            if ! $CHANGED_ONLY || is_changed_file "AGENTS.md"; then
+                "${markdownlint_cmd[@]}" "AGENTS.md" \
+                    ${markdownlint_config_args[@]+"${markdownlint_config_args[@]}"} || errors=$((errors + 1))
+            fi
+        fi
     fi
 fi
 
@@ -848,30 +1106,36 @@ if ! should_skip "skills"; then
     if [[ ${#skill_dirs[@]} -gt 0 ]]; then
         info "=== Checking SKILL.md (Agent Skills specification) ==="
 
-        # Verify js-yaml is available before entering the per-file loop.
-        # If unavailable (network/registry), emit one error and skip YAML
-        # parsing entirely — avoids misleading per-file "Malformed YAML"
-        # errors when the real issue is tool availability.
+        # Collect SKILL.md files (scoped to changed files when --changed is active)
+        skill_files=()
+        while IFS= read -r -d '' skill_file; do
+            if $CHANGED_ONLY && ! is_changed_file "$skill_file"; then
+                continue
+            fi
+            skill_files+=("$skill_file")
+        done < <(find -P "${skill_dirs[@]}" -name "SKILL.md" -print0)
+
+        # Parse all SKILL.md frontmatters in a single node/js-yaml pass.
+        # If js-yaml is unavailable (network/registry), emit one error and skip
+        # YAML parsing — avoids misleading per-file "Malformed YAML" errors.
+        skills_fm_file="$VALIDATE_TMPDIR/skills_fm.json"
         js_yaml_available=true
-        if ! echo '{}' | run_npx --yes "js-yaml@${JS_YAML_VERSION}" >/dev/null 2>&1; then
-            echo "Error: js-yaml is not available (npx js-yaml@${JS_YAML_VERSION} failed). Check network/registry." >&2
-            errors=$((errors + 1))
-            js_yaml_available=false
+        if [[ ${#skill_files[@]} -gt 0 ]]; then
+            if ! parse_skill_frontmatters "$skills_fm_file" "${skill_files[@]}"; then
+                echo "Error: js-yaml is not available (npx js-yaml@${JS_YAML_VERSION} failed). Check network/registry." >&2
+                errors=$((errors + 1))
+                js_yaml_available=false
+            fi
         fi
 
         # Collect validated skill names for duplicate detection,
         # avoiding a second parse pass over every SKILL.md.
         validated_skill_names=()
 
-        while IFS= read -r -d '' skill_file; do
+        for ((skill_idx = 0; skill_idx < ${#skill_files[@]}; skill_idx++)); do
+            skill_file="${skill_files[$skill_idx]}"
             skill_dir=$(dirname "$skill_file")
             folder_name=$(basename "$skill_dir")
-
-            # Extract raw YAML frontmatter between --- delimiters.
-            # awk isolates the text block; js-yaml converts to JSON so jq
-            # can extract fields — handles multi-line scalars (>, |) that
-            # raw line-matching would miss.
-            frontmatter_yaml=$(awk '/^---$/{if(++c==2)exit; next} c==1{print}' "$skill_file")
 
             if ! $js_yaml_available; then
                 # Tool unavailable — skip YAML parsing (already reported once above)
@@ -879,24 +1143,21 @@ if ! should_skip "skills"; then
                 continue
             fi
 
-            # Convert frontmatter to JSON once; all field access uses jq.
-            # Capture stderr to distinguish parse errors from tool failures.
-
-            fm_stderr_file=$(mktemp)
-            fm_json=$(echo "$frontmatter_yaml" | npx --yes "js-yaml@${JS_YAML_VERSION}" 2>"$fm_stderr_file") || true
-
-            fm_stderr=$(cat "$fm_stderr_file")
-            rm -f "$fm_stderr_file"
-            if [[ -z "$fm_json" ]]; then
-                if [[ -n "$fm_stderr" ]]; then
-                    echo "Error: Failed to parse YAML frontmatter in $skill_file" >&2
-                    detail "  $fm_stderr"
-                else
+            fm_entry=$(jq -c ".[$skill_idx]" "$skills_fm_file")
+            fm_ok=$(echo "$fm_entry" | jq -r '.ok')
+            if [[ "$fm_ok" != "true" ]]; then
+                fm_empty=$(echo "$fm_entry" | jq -r '.empty')
+                if [[ "$fm_empty" == "true" ]]; then
                     echo "Error: Empty YAML frontmatter in $skill_file" >&2
+                else
+                    fm_stderr=$(echo "$fm_entry" | jq -r '.error // ""')
+                    echo "Error: Failed to parse YAML frontmatter in $skill_file" >&2
+                    [[ -n "$fm_stderr" ]] && detail "  $fm_stderr"
                 fi
                 errors=$((errors + 1))
                 continue
             fi
+            fm_json=$(echo "$fm_entry" | jq -c '.data')
             if ! echo "$fm_json" | jq -e 'type == "object"' >/dev/null 2>&1; then
                 echo "Error: YAML frontmatter is not a mapping in $skill_file" >&2
                 errors=$((errors + 1))
@@ -992,48 +1253,82 @@ if ! should_skip "skills"; then
 
             # --- Quality: description too short ---
             if [[ -n "$fm_desc" && ${#fm_desc} -lt 20 ]]; then
-                echo "Warning: Description is only ${#fm_desc} chars (consider ≥20 for agent matching) in $skill_file" >&2
+                quality_warn "Description is only ${#fm_desc} chars (consider ≥20 for agent matching) in $skill_file"
             fi
 
             # --- Quality: description missing trigger language ---
-            if [[ -n "$fm_desc" ]] && ! echo "$fm_desc" | grep -qiE 'use when|use for|use if|use this|when you need|invoke when|trigger when|designed for'; then
-                echo "Warning: Description lacks trigger language (e.g. 'use when ...') in $skill_file" >&2
+            if [[ -n "$fm_desc" ]] && ! echo "$fm_desc" | grep -qiE '(^|[^[:alnum:]])(use (when|whenever|for|if|this|to|before|after)|when (you|asked|working|a user|investigating|building|debugging|reviewing|creating|editing|running|deploying)|invoke (when|for)|triggers?( on| when| phrases|:)|triggered (by|when)|designed for|call when|run when)'; then
+                quality_warn "Description lacks trigger language (e.g. 'use when ...') in $skill_file"
             fi
 
             # --- Quality: body checks (empty, too long, broken links) ---
-            skill_body=$(awk '/^---$/{if(++c==2){body=1; next}} body{print}' "$skill_file")
+            skill_body=$(awk '{ sub(/\r$/, "") } /^---$/{if(++c==2){body=1; next}} body{print}' "$skill_file")
             skill_body_stripped=$(echo "$skill_body" | sed '/^[[:space:]]*$/d')
 
             if [[ -z "$skill_body_stripped" ]]; then
-                echo "Warning: SKILL.md body is empty (no instructions after frontmatter) in $skill_file" >&2
+                quality_warn "SKILL.md body is empty (no instructions after frontmatter) in $skill_file"
             else
                 body_lines=$(echo "$skill_body" | wc -l | tr -d ' ')
                 if [[ "$body_lines" -gt 500 ]]; then
-                    echo "Warning: SKILL.md body is $body_lines lines (recommended <500) in $skill_file" >&2
+                    quality_warn "SKILL.md body is $body_lines lines (recommended <500) in $skill_file"
                 fi
 
-                # Check for broken local links in body
-                # Strip inline code spans (``...`` then `...`) before extracting
-                # links to avoid false positives on examples like `](path)`.
-                # shellcheck disable=SC2016  # backtick patterns are literal sed matches
-                while IFS= read -r link_target; do
-                    [[ -z "$link_target" ]] && continue
-                    if [[ ! -e "$skill_dir/$link_target" ]]; then
-                        echo "Warning: Broken link target '$link_target' in $skill_file" >&2
-                    fi
-                done < <(echo "$skill_body" | sed 's/``[^`]*``//g' | sed 's/`[^`]*`//g' \
-                    | grep -oE '\]\(([^)]+)\)' | sed 's/\](//' | sed 's/)//' \
-                    | grep -vE '^(https?://|mailto:|#)' | sed 's/#.*//' | grep -v '^$')
+                # Check for broken local links in body (errors by default; skippable via --skip skill-links).
+                # Track opening fence char + length (CommonMark) and strip inline code spans
+                # (``...`` then `...`) before extracting links, strip optional link titles,
+                # and skip URI schemes (https:, mailto:, ftp:, tel:, etc.) and pure anchors.
+                # shellcheck disable=SC2016  # backtick patterns are literal sed/awk matches
+                if ! should_skip "skill-links"; then
+                    while IFS= read -r link_target; do
+                        [[ -z "$link_target" ]] && continue
+                        if [[ ! -e "$skill_dir/$link_target" ]]; then
+                            echo "Error: Broken link target '$link_target' in $skill_file" >&2
+                            errors=$((errors + 1))
+                        fi
+                    done < <(echo "$skill_body" \
+                        | awk '
+                            {
+                                line = $0
+                                sub(/^[[:space:]]*/, "", line)
+                                if (!in_fence) {
+                                    if (match(line, /^(```+|~~~+)/)) {
+                                        fence_char = substr(line, 1, 1)
+                                        fence_len = RLENGTH
+                                        in_fence = 1
+                                        next
+                                    }
+                                    print
+                                } else {
+                                    if (substr(line, 1, 1) == fence_char && match(line, /^(```+|~~~+)[[:space:]]*$/)) {
+                                        # Trim trailing whitespace to verify exact fence run length
+                                        trimmed = line
+                                        sub(/[[:space:]]*$/, "", trimmed)
+                                        if (length(trimmed) >= fence_len) {
+                                            in_fence = 0
+                                        }
+                                    }
+                                }
+                            }
+                        ' \
+                        | sed 's/``[^`]*``//g' | sed 's/`[^`]*`//g' \
+                        | grep -oE '\]\(([^)]+)\)' | sed 's/\](//' | sed 's/)//' \
+                        | sed -E "s/[[:space:]]+[\"'\\(].*$//; s/^<//; s/>$//" \
+                        | grep -vE '^([a-zA-Z][a-zA-Z0-9+.-]*:|#)' | sed 's/#.*//' | grep -v '^$')
+                fi
             fi
 
-        done < <(find -P "${skill_dirs[@]}" -name "SKILL.md" -print0)
+        done
 
-        info "=== Checking for duplicate skill names ==="
-        dupes=$(printf '%s\n' "${validated_skill_names[@]}" | sort | uniq -d)
-        if [[ -n "$dupes" ]]; then
-            echo "Error: Duplicate skill names found:" >&2
-            echo "$dupes" >&2
-            errors=$((errors + 1))
+        if $CHANGED_ONLY; then
+            detail "Skipping duplicate skill name check in --changed mode"
+        elif [[ ${#validated_skill_names[@]} -gt 0 ]]; then
+            info "=== Checking for duplicate skill names ==="
+            dupes=$(printf '%s\n' "${validated_skill_names[@]}" | sort | uniq -d)
+            if [[ -n "$dupes" ]]; then
+                echo "Error: Duplicate skill names found:" >&2
+                echo "$dupes" >&2
+                errors=$((errors + 1))
+            fi
         fi
     fi
 fi
@@ -1171,22 +1466,31 @@ if $CHECK_DEPLOY; then
         # Verifies repo skills are installed via Gemini's first-class skill management.
         # Only runs when gemini-extension.json is present (Gemini extension context).
         if [[ -f "gemini-extension.json" ]]; then
-            deploy_ge_skill_names=()
+            deploy_ge_skill_files=()
             for sd in skills .agents/skills .claude/skills .opencode/skills; do
                 [[ -d "$sd" ]] || continue
                 while IFS= read -r -d '' skill_file; do
-
-                    deploy_err_file=$(mktemp)
-                    fm_name=$(awk '/^---$/{if(++c==2)exit; next} c==1{print}' "$skill_file" | npx --yes "js-yaml@${JS_YAML_VERSION}" 2>"$deploy_err_file" | jq -r '.name // empty' 2>>"$deploy_err_file") || true
-                    if [[ -n "$fm_name" ]]; then
-                        deploy_ge_skill_names+=("$fm_name")
-                    else
-                        echo "Warning: Could not extract skill name from $skill_file" >&2
-                        detail "  $(cat "$deploy_err_file")"
-                    fi
-                    rm -f "$deploy_err_file"
+                    deploy_ge_skill_files+=("$skill_file")
                 done < <(find -P "$sd" -name "SKILL.md" -print0)
             done
+            deploy_ge_skill_names=()
+            if [[ ${#deploy_ge_skill_files[@]} -gt 0 ]]; then
+                deploy_ge_fm="$VALIDATE_TMPDIR/deploy_ge_fm.json"
+                if parse_skill_frontmatters "$deploy_ge_fm" "${deploy_ge_skill_files[@]}"; then
+                    for ((d_idx = 0; d_idx < ${#deploy_ge_skill_files[@]}; d_idx++)); do
+                        fm_name=$(jq -r ".[$d_idx].data.name // empty" "$deploy_ge_fm" 2>/dev/null) || fm_name=""
+                        if [[ -n "$fm_name" ]]; then
+                            deploy_ge_skill_names+=("$fm_name")
+                        else
+                            echo "Warning: Could not extract skill name from ${deploy_ge_skill_files[$d_idx]}" >&2
+                            fm_err=$(jq -r ".[$d_idx].error // empty" "$deploy_ge_fm" 2>/dev/null) || fm_err=""
+                            [[ -n "$fm_err" ]] && detail "  $fm_err"
+                        fi
+                    done
+                else
+                    echo "Warning: js-yaml unavailable; skipping Gemini skills name extraction" >&2
+                fi
+            fi
             if [[ ${#deploy_ge_skill_names[@]} -gt 0 ]]; then
                 info "=== Checking deployment (Gemini skills) ==="
                 if ge_skills_list=$(gemini skills list 2>&1); then
@@ -1215,22 +1519,31 @@ if $CHECK_DEPLOY; then
     agents_skills_dir="${AGENTS_SKILLS_DIR:-${HOME}/.agents/skills}"
 
     # Collect expected skill names from SKILL.md discovery
-    deploy_skill_names=()
+    deploy_skill_files=()
     for sd in skills .agents/skills .claude/skills .opencode/skills; do
         [[ -d "$sd" ]] || continue
         while IFS= read -r -d '' skill_file; do
-
-            deploy_err_file=$(mktemp)
-            fm_name=$(awk '/^---$/{if(++c==2)exit; next} c==1{print}' "$skill_file" | npx --yes "js-yaml@${JS_YAML_VERSION}" 2>"$deploy_err_file" | jq -r '.name // empty' 2>>"$deploy_err_file") || true
-            if [[ -n "$fm_name" ]]; then
-                deploy_skill_names+=("$fm_name")
-            else
-                echo "Warning: Could not extract skill name from $skill_file" >&2
-                detail "  $(cat "$deploy_err_file")"
-            fi
-            rm -f "$deploy_err_file"
+            deploy_skill_files+=("$skill_file")
         done < <(find -P "$sd" -name "SKILL.md" -print0)
     done
+    deploy_skill_names=()
+    if [[ ${#deploy_skill_files[@]} -gt 0 ]]; then
+        deploy_hub_fm="$VALIDATE_TMPDIR/deploy_hub_fm.json"
+        if parse_skill_frontmatters "$deploy_hub_fm" "${deploy_skill_files[@]}"; then
+            for ((d_idx = 0; d_idx < ${#deploy_skill_files[@]}; d_idx++)); do
+                fm_name=$(jq -r ".[$d_idx].data.name // empty" "$deploy_hub_fm" 2>/dev/null) || fm_name=""
+                if [[ -n "$fm_name" ]]; then
+                    deploy_skill_names+=("$fm_name")
+                else
+                    echo "Warning: Could not extract skill name from ${deploy_skill_files[$d_idx]}" >&2
+                    fm_err=$(jq -r ".[$d_idx].error // empty" "$deploy_hub_fm" 2>/dev/null) || fm_err=""
+                    [[ -n "$fm_err" ]] && detail "  $fm_err"
+                fi
+            done
+        else
+            echo "Warning: js-yaml unavailable; skipping shared skills hub name extraction" >&2
+        fi
+    fi
 
     if [[ ${#deploy_skill_names[@]} -gt 0 ]]; then
         info "=== Checking deployment (~/.agents/skills/) ==="

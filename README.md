@@ -19,7 +19,7 @@ Cross-agent plugin/extension/skill validation. Works with Claude Code, Gemini CL
 - `package.json` with `.pi` key → path resolution, keyword check, TypeScript syntax
 - `AGENTS.md` / `codex.md` → Codex/OpenCode detection
 
-**Cross-platform** — metadata consistency across manifests (name, version, description), SKILL.md validation per the [Agent Skills specification](https://agentskills.io/docs/specification) (name format, description, frontmatter allowlist, discovery paths), duplicate skill detection, quality warnings (short/missing-trigger descriptions, empty/oversized body, broken local links).
+**Cross-platform** — metadata consistency across manifests (name, version, description), SKILL.md validation per the [Agent Skills specification](https://agentskills.io/docs/specification) (name format, description, frontmatter allowlist, discovery paths), duplicate skill detection, broken local link errors, and quality warnings (short/missing-trigger descriptions, empty/oversized body — promoted to errors with `--strict`).
 
 **Tier 3 — Deployment verification** (opt-in via `--check-deploy`):
 
@@ -32,7 +32,7 @@ Cross-agent plugin/extension/skill validation. Works with Claude Code, Gemini CL
 ### Script
 
 ```sh
-./validate.sh [--skip CHECKS] [--check-deploy] [--verbose] [--quiet] [--version] [-h|--help] [TARGET_DIR]
+./validate.sh [--skip CHECKS] [--strict] [--changed[=REF]] [--check-deploy] [--verbose] [--quiet] [--version] [-h|--help] [TARGET_DIR]
 ```
 
 Skip individual checks with a comma-separated list:
@@ -47,14 +47,14 @@ Multiple `--skip` flags are concatenated:
 ./validate.sh --skip json,yaml --skip claude /path/to/plugin
 ```
 
-Available skip values: `json`, `yaml`, `markdown`, `shell`, `python`, `claude`, `gemini`, `pi`, `codex`, `opencode`, `crosscheck`, `skills`, `skill-name-match`.
+Available skip values: `json`, `yaml`, `markdown`, `shell`, `python`, `claude`, `gemini`, `pi`, `codex`, `opencode`, `crosscheck`, `skills`, `skill-name-match`, `skill-links`.
 
 The `VALIDATE_SKIP` environment variable works the same way and merges with `--skip`.
 
 The `AGENTS_SKILLS_DIR` environment variable overrides the default skills hub
 path (`~/.agents/skills/`) for Tier 3 deployment checks.
 
-`--verbose` shows additional detail like system tool versions. `--quiet` suppresses section headers and informational output (only errors and summary). `--check-deploy` runs Tier 3 deployment verification (off by default). `--version` prints the version number and exits.
+`--strict` treats SKILL.md quality warnings (short description, missing trigger language, empty body, body >500 lines) as errors. `--changed` scopes Tier 1 linters, `SKILL.md` validation, and Tier 2 Claude/Gemini manifest checks to files changed vs `HEAD` plus untracked files (use `--changed=origin/main` to diff against another Git ref; `crosscheck`, `pi`, and `scripts/validate-extra.sh` still run, and duplicate skill-name detection is skipped). In GitHub Actions, pass a base ref (e.g. `changed: origin/main`) with `fetch-depth: 0` on `actions/checkout` — `changed: true` diffs uncommitted changes against `HEAD`, which is empty on a clean checkout. `--verbose` shows additional detail like system tool versions. `--quiet` suppresses section headers and informational output (only errors and summary). `--check-deploy` runs Tier 3 deployment verification (off by default). `--version` prints the version number and exits.
 
 ### GitHub Action
 
@@ -63,6 +63,8 @@ path (`~/.agents/skills/`) for Tier 3 deployment checks.
   with:
     path: "."           # default: repo root
     skip: ""            # default: none
+    strict: false       # default: false (promote SKILL.md quality warnings to errors)
+    changed: ""         # default: "" (in CI use a ref like 'origin/main' with fetch-depth: 0)
     check-deploy: false # default: false (Tier 3)
 ```
 
@@ -100,7 +102,7 @@ Linter configs are auto-discovered from the target repo. If none exist, bundled 
 - **Zero-config**: runs with no setup against any agent plugin/extension/skill repo
 - **Auto-detect**: platforms detected by file presence, not flags
 - **Auditable**: all tool versions pinned and overridable; GitHub Actions use full SHA pins
-- **System-first**: prefers system-installed `yamllint` and `ruff` before falling back to `uvx`
+- **System-first**: prefers system-installed `markdownlint`, `yamllint`, and `ruff` before falling back to `npx`/`uvx`
 
 ## Supply chain
 

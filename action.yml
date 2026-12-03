@@ -50,6 +50,16 @@ inputs:
     description: Verify installed state matches repo manifests (Tier 3)
     required: false
     default: "false"
+  strict:
+    description: Treat SKILL.md quality warnings as errors
+    required: false
+    default: "false"
+  changed:
+    description: >-
+      Only validate files changed vs a Git ref (e.g. 'origin/main' with
+      fetch-depth 0; 'true' diffs uncommitted changes vs HEAD)
+    required: false
+    default: ""
 
 outputs:
   result:
@@ -95,10 +105,20 @@ runs:
         TYPESCRIPT_VERSION: ${{ inputs.typescript-version }}
         JS_YAML_VERSION: ${{ inputs.js-yaml-version }}
         CHECK_DEPLOY: ${{ inputs.check-deploy }}
+        STRICT: ${{ inputs.strict }}
+        CHANGED: ${{ inputs.changed }}
       run: |
         args=()
         if [[ "$CHECK_DEPLOY" == "true" ]]; then
           args+=("--check-deploy")
+        fi
+        if [[ "$STRICT" == "true" ]]; then
+          args+=("--strict")
+        fi
+        if [[ "$CHANGED" == "true" ]]; then
+          args+=("--changed")
+        elif [[ -n "$CHANGED" && "$CHANGED" != "false" ]]; then
+          args+=("--changed=${CHANGED}")
         fi
         args+=("$INPUT_PATH")
         "${{ github.action_path }}/validate.sh" "${args[@]}"
