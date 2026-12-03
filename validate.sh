@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-VALIDATE_VERSION="1.6.1"
+VALIDATE_VERSION="1.7.0"
 
 # --- Usage ---
 usage() {

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-03
+
 ### Added
 
 - `--strict` flag (and `strict` action input) to treat SKILL.md quality
